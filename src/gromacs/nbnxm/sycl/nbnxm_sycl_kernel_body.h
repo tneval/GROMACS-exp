@@ -117,6 +117,26 @@ static inline void forceFetchAdd(T& val, const T delta, const bool nonAtomic)
     }
 }
 
+/*! \brief EXPERIMENT: launch the force kernel with a linear work-group.
+ *
+ * With a linear work-group of c_clSize * c_clSize x 1 x 1 work-items (instead of
+ * c_clSize x c_clSize), the kernel computes tidxi and tidxj from the linear local id. The
+ * cluster pairs and the results are the same; only the mapping of the work-items changes.
+ * On PoCL CPU the work-item loop then runs over all c_clSize * c_clSize work-items instead of
+ * c_clSize, so with 4x4 clusters it can be vectorized 16 lanes wide (8 or 16 on RISC-V with
+ * VLEN 256) instead of 4.
+ *
+ * For contiguous vector accesses, the i-atom data in local memory is then stored once per
+ * work-item ([i-cluster][work-item], each i-atom c_clSize times) instead of once per i-atom
+ * ([i-cluster][tidxi]): consecutive work-items then read consecutive floats.
+ *
+ * Set GMX_NBNXM_SYCL_LINEAR_WORK_GROUP to 0 or 1 to override the default.
+ */
+#ifndef GMX_NBNXM_SYCL_LINEAR_WORK_GROUP
+#    define GMX_NBNXM_SYCL_LINEAR_WORK_GROUP GMX_SYCL_ACPP
+#endif
+static constexpr bool sc_linearWorkGroup = (GMX_NBNXM_SYCL_LINEAR_WORK_GROUP != 0);
+
 using sycl::access::fence_space;
 using mode = sycl::access_mode;
 
@@ -772,10 +792,13 @@ static auto nbnxmKernel(CommandGroupHandler cgh,
     // (c * c_numIAtoms + k) gets turned into a bitwise "or" on the way through SPIR-V (which loses
     // the "disjoint" information), and then the vectorizer can not see the addresses are
     // consecutive and gathers the values.
-    constexpr int c_numIAtoms = c_superClusterSize * c_clSize;
-    using XqComponent         = StaticLocalStorage<float, c_numIAtoms>;
-    using AtomTypeI           = StaticLocalStorage<int, c_numIAtoms, !props.vdwComb>;
-    using LjCombIComponent    = StaticLocalStorage<float, c_numIAtoms, props.vdwComb>;
+    // With a linear work-group (sc_linearWorkGroup), each i-atom is stored once per work-item
+    // that uses it: entry i * c_clSizeSq + tidx holds atom tidxi of i-cluster i.
+    constexpr int c_iCacheStride  = sc_linearWorkGroup ? c_clSizeSq : c_clSize;
+    constexpr int c_numICache     = c_superClusterSize * c_iCacheStride;
+    using XqComponent             = StaticLocalStorage<float, c_numICache>;
+    using AtomTypeI               = StaticLocalStorage<int, c_numICache, !props.vdwComb>;
+    using LjCombIComponent        = StaticLocalStorage<float, c_numICache, props.vdwComb>;
     auto sm_xiHostStorage        = XqComponent::makeHostStorage(cgh);
     auto sm_yiHostStorage        = XqComponent::makeHostStorage(cgh);
     auto sm_ziHostStorage        = XqComponent::makeHostStorage(cgh);
@@ -857,9 +880,23 @@ static auto nbnxmKernel(CommandGroupHandler cgh,
                 sm_prunedPairCountHostStorage, sm_prunedPairCountDeviceStorage);
 
         /* thread/block/warp id-s */
-        const unsigned tidxi = itemIdx.get_local_id(2);
-        const unsigned tidxj = itemIdx.get_local_id(1);
-        const unsigned tidx  = tidxj * c_clSize + tidxi;
+        unsigned tidxi, tidxj;
+        if constexpr (sc_linearWorkGroup)
+        {
+            // Linear work-group (see sc_linearWorkGroup): same tidxi/tidxj as with the 2D one.
+            const unsigned linearId = itemIdx.get_local_id(2);
+            tidxi                   = linearId % c_clSize;
+            tidxj                   = linearId / c_clSize;
+        }
+        else
+        {
+            tidxi = itemIdx.get_local_id(2);
+            tidxj = itemIdx.get_local_id(1);
+        }
+        const unsigned tidx = tidxj * c_clSize + tidxi;
+        // Where this work-item finds the atom tidxi of i-cluster i in the i-atom local arrays:
+        // index i * c_iCacheStride + iCacheOffset.
+        const unsigned iCacheOffset = sc_linearWorkGroup ? tidx : tidxi;
 
         const unsigned bidx = itemIdx.get_group(2);
 
@@ -907,7 +944,39 @@ static auto nbnxmKernel(CommandGroupHandler cgh,
         // We may need only a subset of threads active for preloading i-atoms
         // depending on the super-cluster and cluster / thread-block size.
         constexpr bool c_loadUsingAllXYThreads = (c_clSize == c_superClusterSize);
-        if (c_loadUsingAllXYThreads || tidxj < c_superClusterSize)
+        if constexpr (sc_linearWorkGroup)
+        {
+            // Each work-item stores atom tidxi of every i-cluster in its own entries (see
+            // c_iCacheStride), so every i-atom is loaded by the c_clSize work-items using it.
+            const Float3 shift = gm_shiftVec[nbSci.shift];
+            #pragma clang loop unroll(disable)
+            for (int i = 0; i < c_superClusterSize; i++)
+            {
+                const int ci       = sci * c_superClusterSize + i;
+                const int ai       = ci * c_clSize + tidxi;
+                const int cacheIdx = i * c_iCacheStride + iCacheOffset;
+
+                Float4 xqi = gm_xq[ai];
+                xqi += Float4(shift[0], shift[1], shift[2], 0.0F);
+                xqi[3] *= epsFac;
+                sm_xi[cacheIdx] = xqi[0];
+                sm_yi[cacheIdx] = xqi[1];
+                sm_zi[cacheIdx] = xqi[2];
+                sm_qi[cacheIdx] = xqi[3];
+
+                if constexpr (!props.vdwComb)
+                {
+                    sm_atomTypeI[cacheIdx] = gm_atomTypes[ai];
+                }
+                else
+                {
+                    const Float2 ljCombI  = gm_ljComb[ai];
+                    sm_ljCombI0[cacheIdx] = ljCombI[0];
+                    sm_ljCombI1[cacheIdx] = ljCombI[1];
+                }
+            }
+        }
+        else if (c_loadUsingAllXYThreads || tidxj < c_superClusterSize)
         {
             #pragma clang loop unroll(disable)
             for (int i = 0; i < c_superClusterSize; i += c_clSize)
@@ -976,7 +1045,7 @@ static auto nbnxmKernel(CommandGroupHandler cgh,
                     // TODO: Are there other options?
                     if constexpr (props.elecEwald || props.elecRF || props.elecCutoff)
                     {
-                        const float qi = sm_qi[i * c_clSize + tidxi];
+                        const float qi = sm_qi[i * c_iCacheStride + iCacheOffset];
                         energyElec += qi * qi;
                     }
                     if constexpr (props.vdwEwald)
@@ -1108,7 +1177,7 @@ static auto nbnxmKernel(CommandGroupHandler cgh,
                         // i cluster index
                         const int ci = sci * c_superClusterSize + i;
                         // all threads load an atom from i cluster ci into shmem!
-                        const int    iAtomIdx = i * c_clSize + tidxi;
+                        const int    iAtomIdx = i * c_iCacheStride + iCacheOffset;
                         const Float4 xqi(sm_xi[iAtomIdx],
                                          sm_yi[iAtomIdx],
                                          sm_zi[iAtomIdx],
@@ -1149,14 +1218,12 @@ static auto nbnxmKernel(CommandGroupHandler cgh,
                             if constexpr (!props.vdwComb)
                             {
                                 /* LJ 6*C6 and 12*C12 */
-                                atomTypeI = sm_atomTypeI[i * c_clSize + tidxi];
+                                atomTypeI = sm_atomTypeI[iAtomIdx];
                                 c6c12 = *indexedAddress(gm_nbfp, numTypes * atomTypeI + atomTypeJ);
                             }
                             else
                             {
-                                const Float2 ljCombI(
-                                        sm_ljCombI0[i * c_clSize + tidxi],
-                                        sm_ljCombI1[i * c_clSize + tidxi]);
+                                const Float2 ljCombI(sm_ljCombI0[iAtomIdx], sm_ljCombI1[iAtomIdx]);
                                 if constexpr (props.vdwCombGeom)
                                 {
                                     c6c12 = Float2(ljCombI[0] * ljCombJ[0], ljCombI[1] * ljCombJ[1]);
@@ -1403,7 +1470,9 @@ static void launchNbnxmKernel(const DeviceStream& deviceStream, const int numSci
      */
     constexpr int           c_clSize  = sc_gpuClusterSize(sc_layoutType);
     const int               numBlocks = numSci;
-    const sycl::range<3>    blockSize{ 1, c_clSize, c_clSize };
+    // EXPERIMENT: optionally a linear work-group, see sc_linearWorkGroup.
+    const sycl::range<3> blockSize = sc_linearWorkGroup ? sycl::range<3>{ 1, 1, c_clSize * c_clSize }
+                                                        : sycl::range<3>{ 1, c_clSize, c_clSize };
     const sycl::range<3>    globalSize{ blockSize[0], blockSize[1], numBlocks * blockSize[2] };
     const sycl::nd_range<3> range{ globalSize, blockSize };
 
